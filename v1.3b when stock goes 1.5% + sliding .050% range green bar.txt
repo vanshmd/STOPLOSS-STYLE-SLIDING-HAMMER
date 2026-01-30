@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+"""
+Backtest: F&O Stocks (NSE cash 1-min) — Gap Up + Strong First 5-min Candle
+→ Intraday Threshold Breakout via 1-min Strong Green Candle (EOD Exit)
+
+New Entry Logic (this version)
+------------------------------
+- After the first 5-minute window (first 5 x 1-min candles), we define an
+  intraday "threshold" price based on that window's high.
+- From **after ~09:20** onward, we scan each 1-minute candle in a sliding way.
+- We take an entry on the **first 1-minute candle** that:
+    * Is **green**: close > open.
+    * Has **range_pct > 0.50%**:
+          range_pct = (high - low) / open * 100
+    * Has **body_pct >= 85%**:
+          body_pct = abs(close - open) / (high - low) * 100
+    * Is entirely **above the intraday threshold**:
+          threshold = first5_high * (1 + 0.10 / 100)   # first 5-min high + 0.10%
+          low >= threshold
+
+- As soon as such a 1-min candle appears, we ENTER LONG at its close price.
+
+All other filters (gap up, strong first 5-min candle, EOD exit logic) remain.
+
+Usage
+-----
+pip install kiteconnect pandas python-dateutil
+
+python backtest_fno_gapup_1m_green_breakout.py \\
+  --api-key YOUR_API_KEY --access-token YOUR_ACCESS_TOKEN \\
+  --start 2025-10-01 --end 2025-10-31 \\
+  --include-indices 0 \\
+  --throttle-ms 200 \\
+  --max-symbols 0 \\
+  --verbose 1
+"""
+
+import argparse
+import csv
+import time
+from dataclasses import dataclass
+from datetime import datetime, date, timedelta, time as dtime
+from typing import Dict, List, Optional
+
+import pandas as pd
+from dateutil.parser import isoparse
+from kiteconnect import KiteConnect
+
+# --------------------------- F&O universe helpers ---------------------------
+
+INDEX_LIKE = {
+    "NIFTY",
+    "NIFTY50",
+    "NIFTY 50",
+    "NIFTYBANK",
+    "BANKNIFTY",
+    "FINNIFTY",
+    "MIDCPNIFTY",
+    "SENSEX",
+    "BANKEX",
+    "NIFTYIT",
+    "NIFTYMID50",
+    "NIFTY500",
+    "NIFTY100",
+    "NIFTY200",
+    "NIFTYFINSERVICE",
+}
+
+
+def load_fno_stock_symbols(kite: KiteConnect, include_indices: bool) -> List[str]:
+    """
+    Build the list of F&O underlyings from NFO instruments and map to NSE cash symbols.
+    Returns a list of NSE trading symbols (strings) to request historical data for.
+    """
+    ins_nfo = kite.instruments("NFO")
+    names = set()
+
+    for x in ins_nfo:
+        seg = str(x.get("segment") or "")
+        it = str(x.get("instrument_type") or "")
+        if not (seg.startswith("NFO") and it in ("FUT", "CE", "PE")):
+            continue
+
+        base = str(x.get("name") or "").strip().upper()
+        if not base:
+            # try extracting prefix from tradingsymbol
+            tsym = str(x.get("tradingsymbol") or "").strip().upper()
+            prefix = []
+            for ch in tsym:
+                if ch.isdigit():
+                    break
+                prefix.append(ch)
+            base = "".join(prefix).replace("-", "").replace("_", "").strip().upper()
+
+        if not base:
+            continue
+
+        if (not include_indices) and (base in INDEX_LIKE or base.startswith("NIFTY")):
+            # skip index-like underlyings unless explicitly requested
+            continue
+
+        names.add(base)
+
+    # Map to NSE cash instruments by exact tradingsymbol match
+    ins_nse = kite.instruments("NSE")
+    nse_by_ts = {str(x.get("tradingsymbol") or "").strip().upper(): x for x in ins_nse}
+    symbols = [s for s in names if s in nse_by_ts]
+
+    return sorted(symbols)
+
+
+def nse_token_map(kite: KiteConnect, symbols: List[str]) -> Dict[str, int]:
+    """
+    Return {symbol: instrument_token} for NSE cash instruments.
+    """
+    ins_nse = kite.instruments("NSE")
+    by_ts = {
+        str(x.get("tradingsymbol") or "").strip().upper(): int(
+            x.get("instrument_token")
+        )
+        for x in ins_nse
+    }
+    out: Dict[str, int] = {}
+    for s in symbols:
+        tok = by_ts.get(s)
+        if tok:
+            out[s] = tok
+    return out
+
+
+# --------------------------- Strategy data model ---------------------------
+
+@dataclass
+class TradeResult:
+    trade_date: date
+    symbol: str
+
+    gap_pct: float
+    first5m_range_pct: float
+    first5m_body_pct: float
+
+    entry_time: datetime
+    entry_price: float
+    exit_time: datetime
+    exit_price: float
+
+    pnl_pct: float
+    mfe_pct: float
+    mae_pct: float
+    move_pct_entry: float  # % move from day open to entry
+
+
+# --------------------------- Historical data helper ---------------------------
+
+def fetch_historical_in_chunks(
+    kite: KiteConnect,
+    instrument_token: int,
+    from_dt: datetime,
+    to_dt: datetime,
+    interval: str = "minute",
+    throttle_ms: int = 0,
+) -> pd.DataFrame:
+    """
+    Fetch historical data from Kite in <=60 day chunks.
+    Returns a DataFrame indexed by datetime with OHLCV columns.
+    """
+    frames: List[pd.DataFrame] = []
+    cur_from = from_dt
+
+    while cur_from <= to_dt:
+        cur_to = min(cur_from + timedelta(days=60), to_dt)
+        try:
+            data = kite.historical_data(
+                instrument_token,
+                cur_from,
+                cur_to,
+                interval,
+                continuous=False,
+                oi=False,
+            )
+        except Exception as e:
+            print(f"[WARN] historical fetch failed for token {instrument_token}: {e}")
+            break
+
+        if data:
+            df_chunk = pd.DataFrame(data)
+            df_chunk["date"] = pd.to_datetime(df_chunk["date"])
+            df_chunk.set_index("date", inplace=True)
+            frames.append(df_chunk)
+
+        if throttle_ms > 0:
+            time.sleep(throttle_ms / 1000.0)
+
+        cur_from = cur_to + timedelta(seconds=1)
+
+    if not frames:
+        return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+
+    df_all = pd.concat(frames)
+    df_all = df_all.sort_index()
+    return df_all[["open", "high", "low", "close", "volume"]]
+
+
+# --------------------------- Core backtest logic per symbol ---------------------------
+
+def backtest_single_symbol(
+    df_1m: pd.DataFrame,
+    symbol: str,
+    start_date: date,
+    end_date: date,
+) -> List[TradeResult]:
+    """
+    Runs the gap-up + first5m + 1-min green breakout strategy on a single 1-minute dataframe.
+
+    df_1m: index = datetime, columns: open, high, low, close, volume
+
+    Entry logic (per day):
+      - Require gap up > 0.50% vs previous close.
+      - Require strong first 5-min candle (range >= 1.5%, body >= 85%, bullish).
+      - Let first5_high = high of first 5 x 1-min bars.
+      - Define threshold = first5_high * 1.001 (first5_high + 0.10%).
+      - From AFTER the first 5 minutes (~from 6th 1-min bar, i.e., after ~09:20),
+        scan each 1-min bar:
+          * green (close > open)
+          * range_pct = (high - low) / open * 100 > 0.50
+          * body_pct  = abs(close - open) / (high - low) * 100 >= 85
+          * low >= threshold  (entire candle above threshold)
+        → Enter at bar's close on the first such bar.
+    """
+    trades: List[TradeResult] = []
+
+    if df_1m.empty:
+        return trades
+
+    df = df_1m.copy()
+    df.index = pd.to_datetime(df.index)
+    df = df.sort_index()
+    df = df[["open", "high", "low", "close", "volume"]]
+
+    # Add date-only key
+    df["date_only"] = df.index.date
+
+    # Daily OHLC (from intraday 1-min data)
+    daily = (
+        df.groupby("date_only")
+        .agg(
+            day_open=("open", "first"),
+            day_high=("high", "max"),
+            day_low=("low", "min"),
+            day_close=("close", "last"),
+        )
+        .sort_index()
+    )
+
+    # Previous day's close (previous TRADING day, not calendar)
+    daily["prev_close"] = daily["day_close"].shift(1)
+
+    for date_only, day_row in daily.iterrows():
+        # Only backtest within requested date range
+        if date_only < start_date or date_only > end_date:
+            continue
+
+        prev_close = day_row["prev_close"]
+        if pd.isna(prev_close) or prev_close == 0:
+            continue
+
+        day_open = float(day_row["day_open"])
+        if day_open <= 0:
+            continue
+
+        # GAP %
+        gap_pct = (day_open - prev_close) / prev_close * 100.0
+        if gap_pct <= 0.50:
+            continue
+
+        # 1-min data for this date
+        day_df = df[df["date_only"] == date_only].copy()
+        if len(day_df) < 10:
+            # not enough intraday data
+            continue
+
+        day_df = day_df.sort_index()
+
+        # First 5 x 1-min candles = first 5-min window
+        first_5 = day_df.iloc[:5]
+        o5 = float(first_5["open"].iloc[0])
+        h5 = float(first_5["high"].max())
+        l5 = float(first_5["low"].min())
+        c5 = float(first_5["close"].iloc[-1])
+
+        if h5 <= l5:
+            continue
+
+        # 1.5% intraday move in first 5-min (relative to open of that window)
+        range_5_pct = (h5 - l5) / o5 * 100.0
+
+        # Body % of that candle
+        body_5_pct = abs(c5 - o5) / (h5 - l5) * 100.0
+
+        # Conditions: range >= 1.5%, body >= 85%, bullish
+        if not (range_5_pct >= 1.5 and body_5_pct >= 85.0 and c5 > o5):
+            continue
+
+        # First 5-min intraday high and threshold level (first5_high + 0.10%)
+        first5_high = float(first_5["high"].max())
+        threshold = first5_high * (1.0 + 0.10 / 100.0)
+
+        entry_time: Optional[datetime] = None
+        entry_price: Optional[float] = None
+
+        # Sliding 1-min scan starting after the first 5 minutes
+        # (we also ensure clock time >= 09:20 for extra safety)
+        for i in range(5, len(day_df)):
+            row = day_df.iloc[i]
+            ts = day_df.index[i]
+
+            # Optional time-based guard: skip any bar before 09:20
+            if ts.time() < dtime(9, 20):
+                continue
+
+            o = float(row["open"])
+            h = float(row["high"])
+            l = float(row["low"])
+            c = float(row["close"])
+
+            if o <= 0 or h <= l:
+                continue
+
+            # Green candle
+            if c <= o:
+                continue
+
+            # Range % > 0.50
+            range_pct = (h - l) / o * 100.0
+            if range_pct <= 0.50:
+                continue
+
+            # Body % >= 85
+            body_pct = abs(c - o) / (h - l) * 100.0
+            if body_pct < 85.0:
+                continue
+
+            # Candle entirely above threshold
+            if l < threshold:
+                continue
+
+            # All conditions met → take entry and stop scanning
+            entry_time = ts
+            entry_price = c
+            break
+
+        if entry_time is None or entry_price is None:
+            # No qualifying candle → no trade that day
+            continue
+
+        # Determine exit: first 1-min bar at or after 15:15, else last bar of day
+        trade_df = day_df.loc[entry_time:]
+        if trade_df.empty:
+            continue
+
+        target_time = dtime(15, 15)
+        idx_times = trade_df.index.time
+        mask_after = idx_times >= target_time
+        exit_candidates = trade_df[mask_after]
+
+        if exit_candidates.empty:
+            exit_bar = trade_df.iloc[-1]
+            exit_time = trade_df.index[-1]
+        else:
+            exit_bar = exit_candidates.iloc[0]
+            exit_time = exit_candidates.index[0]
+
+        exit_price = float(exit_bar["close"])
+
+        # Extract trade window for MFE/MAE
+        period_df = day_df.loc[entry_time:exit_time]
+        max_price = float(period_df["high"].max())
+        min_price = float(period_df["low"].min())
+
+        mfe_pct = (max_price - entry_price) / entry_price * 100.0
+        mae_pct = (min_price - entry_price) / entry_price * 100.0  # negative/0
+        pnl_pct = (exit_price - entry_price) / entry_price * 100.0
+
+        # Stock move % at entry: from day open to entry price
+        move_pct_entry = (entry_price - day_open) / day_open * 100.0
+
+        trades.append(
+            TradeResult(
+                trade_date=date_only,
+                symbol=symbol,
+                gap_pct=round(gap_pct, 4),
+                first5m_range_pct=round(range_5_pct, 4),
+                first5m_body_pct=round(body_5_pct, 4),
+                entry_time=entry_time,
+                entry_price=round(entry_price, 4),
+                exit_time=exit_time,
+                exit_price=round(exit_price, 4),
+                pnl_pct=round(pnl_pct, 4),
+                mfe_pct=round(mfe_pct, 4),
+                mae_pct=round(mae_pct, 4),
+                move_pct_entry=round(move_pct_entry, 4),
+            )
+        )
+
+    return trades
+
+
+# --------------------------- Backtest runner ---------------------------
+
+def run_backtest(
+    api_key: str,
+    access_token: str,
+    start_str: str,
+    end_str: str,
+    include_indices: int,
+    throttle_ms: int,
+    max_symbols: Optional[int],
+    verbose: int,
+):
+    kite = KiteConnect(api_key=api_key)
+    kite.set_access_token(access_token)
+
+    # Universe: all F&O underlyings mapped to NSE cash
+    symbols = load_fno_stock_symbols(kite, include_indices=bool(include_indices))
+    if max_symbols:
+        symbols = symbols[: int(max_symbols)]
+
+    if verbose:
+        print(f"F&O universe size (cash symbols): {len(symbols)}")
+
+    token_map = nse_token_map(kite, symbols)
+    # Ensure we only keep those that mapped successfully
+    symbols = [s for s in symbols if s in token_map]
+
+    if verbose:
+        print(f"Symbols with NSE tokens mapped: {len(symbols)}")
+
+    # Parse dates
+    start_date = isoparse(start_str).date()
+    end_date = isoparse(end_str).date()
+    if start_date > end_date:
+        raise ValueError("start date must be <= end date")
+
+    # We fetch from one day before start_date to get previous close
+    from_dt = datetime.combine(start_date - timedelta(days=1), dtime(9, 0, 0))
+    to_dt = datetime.combine(end_date, dtime(15, 30, 0))
+
+    all_trades: List[TradeResult] = []
+
+    for idx, sym in enumerate(symbols, 1):
+        tok = token_map[sym]
+        if verbose:
+            print(f"[{idx}/{len(symbols)}] Fetching data for {sym} ({tok})...")
+
+        df_1m = fetch_historical_in_chunks(
+            kite=kite,
+            instrument_token=tok,
+            from_dt=from_dt,
+            to_dt=to_dt,
+            interval="minute",
+            throttle_ms=throttle_ms,
+        )
+        if df_1m.empty:
+            if verbose:
+                print(f"  -> No data, skipping {sym}")
+            continue
+
+        symbol_trades = backtest_single_symbol(
+            df_1m=df_1m,
+            symbol=sym,
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+        all_trades.extend(symbol_trades)
+
+        if verbose and idx % 25 == 0:
+            print(f"Processed {idx} symbols so far...")
+
+    # Convert to DataFrame and write CSV
+    if not all_trades:
+        print("No trades found for the specified period and F&O universe.")
+        return
+
+    df_out = pd.DataFrame([t.__dict__ for t in all_trades])
+    df_out.sort_values(["trade_date", "symbol", "entry_time"], inplace=True)
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    csv_path = f"backtest_fno_gapup_1m_green_breakout_{ts}.csv"
+
+    # Write with human-friendly datetime formatting
+    df_out["entry_time"] = pd.to_datetime(df_out["entry_time"]).dt.strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+    df_out["exit_time"] = pd.to_datetime(df_out["exit_time"]).dt.strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+    df_out.to_csv(csv_path, index=False, quoting=csv.QUOTE_MINIMAL)
+
+    total_trades = len(df_out)
+    avg_pnl = df_out["pnl_pct"].mean()
+    win_rate = (df_out["pnl_pct"] > 0).mean() * 100.0
+
+    print("\n==================== Backtest Summary ====================")
+    print(f"CSV file    : {csv_path}")
+    print(f"Total trades: {total_trades}")
+    print(f"Win rate    : {win_rate:.2f}%")
+    print(f"Avg P&L %   : {avg_pnl:.2f}% per trade")
+    print("==========================================================\n")
+
+
+# --------------------------- CLI entrypoint ---------------------------
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=(
+            "Backtest F&O universe (NSE cash 1-min): "
+            "gap-up + strong first 5-min candle → 1-min green breakout above "
+            "first5-high+0.10% (EOD exit)"
+        )
+    )
+    ap.add_argument("--api-key", required=True, help="Kite API key")
+    ap.add_argument("--access-token", required=True, help="Kite access token")
+    ap.add_argument("--start", required=True, help="Start date YYYY-MM-DD")
+    ap.add_argument("--end", required=True, help="End date YYYY-MM-DD")
+
+    ap.add_argument(
+        "--include-indices",
+        type=int,
+        default=0,
+        help=(
+            "1 = include index underlyings (NIFTY, BANKNIFTY, etc.), "
+            "0 = stocks only (default)"
+        ),
+    )
+    ap.add_argument(
+        "--throttle-ms",
+        type=int,
+        default=200,
+        help="Sleep between historical calls in milliseconds (default 200)",
+    )
+    ap.add_argument(
+        "--max-symbols",
+        type=int,
+        default=0,
+        help="Limit number of F&O symbols for quick tests; 0 = use all",
+    )
+    ap.add_argument(
+        "--verbose",
+        type=int,
+        default=1,
+        help="0 = silent, 1 = basic logs (default)",
+    )
+
+    args = ap.parse_args()
+
+    max_symbols = None if args.max_symbols in (None, 0) else int(args.max_symbols)
+
+    run_backtest(
+        api_key=args.api_key,
+        access_token=args.access_token,
+        start_str=args.start,
+        end_str=args.end,
+        include_indices=int(args.include_indices),
+        throttle_ms=int(args.throttle_ms),
+        max_symbols=max_symbols,
+        verbose=int(args.verbose),
+    )
+
+
+if __name__ == "__main__":
+    main()
